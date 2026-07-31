@@ -38,23 +38,26 @@ localparam OP_IMM    = 7'b0010011;
 localparam OP_REG    = 7'b0110011;
 
 // CPU State Machine
-localparam STATE_IDLE       = 4'd0;
-localparam STATE_IF         = 4'd1;
-localparam STATE_IF_WAIT    = 4'd2;
-localparam STATE_ID         = 4'd3;
-localparam STATE_EX         = 4'd4;
-localparam STATE_MEM_READ   = 4'd5;
-localparam STATE_MEM_WRITE  = 4'd6;
-localparam STATE_WB         = 4'd7;
+localparam STATE_IF        = 4'd0;
+localparam STATE_IF_1      = 4'd1;
+localparam STATE_IF_2      = 4'd2;
+localparam STATE_IF_3      = 4'd3;
+localparam STATE_IF_4      = 4'd4;
+localparam STATE_ID        = 4'd5;
+localparam STATE_EX        = 4'd6;
+localparam STATE_MEM       = 4'd7;
+localparam STATE_MEM_WAIT  = 4'd8;
+localparam STATE_WB        = 4'd9;
 
 // Registers
 reg [31:0] registers [0:31];
 reg [31:0] pc;
 reg [3:0]  state;
 reg [31:0] inst;
-reg [2:0]  byte_cnt;
 reg [31:0] inst_buffer;
 reg [31:0] mem_buffer;
+reg [1:0]  mem_byte_idx;
+reg [1:0]  mem_access_size; // 0=byte, 1=half, 2=word
 
 // Decoded instruction
 reg [6:0]  opcode;
@@ -65,12 +68,14 @@ reg [31:0] imm;
 reg [31:0] rs1_val, rs2_val;
 reg [31:0] alu_result;
 reg [31:0] mem_addr;
+reg        is_mem_read;
+reg        is_mem_write;
 
 integer i;
 
 assign dbgreg_dout = registers[10]; // a0 for debugging
 
-// Sign extension helper functions
+// Sign extension functions
 function [31:0] sign_extend_i;
   input [31:0] inst_in;
   begin
@@ -111,7 +116,8 @@ always @(posedge clk_in) begin
     pc <= 32'h00000000;
     state <= STATE_IF;
     mem_wr <= 1'b0;
-    byte_cnt <= 3'b0;
+    mem_a <= 32'h00000000;
+    mem_dout <= 8'h00;
 
     for (i = 0; i < 32; i = i + 1) begin
       registers[i] <= 32'h00000000;
@@ -123,36 +129,37 @@ always @(posedge clk_in) begin
   else begin
     case (state)
       STATE_IF: begin
-        // Start instruction fetch
+        // Start instruction fetch - byte 0
         mem_a <= pc;
         mem_wr <= 1'b0;
-        byte_cnt <= 3'b0;
-        state <= STATE_IF_WAIT;
+        state <= STATE_IF_1;
       end
 
-      STATE_IF_WAIT: begin
-        // Fetch instruction bytes
-        case (byte_cnt)
-          3'b000: begin
-            inst_buffer[7:0] <= mem_din;
-            mem_a <= pc + 1;
-            byte_cnt <= 3'b001;
-          end
-          3'b001: begin
-            inst_buffer[15:8] <= mem_din;
-            mem_a <= pc + 2;
-            byte_cnt <= 3'b010;
-          end
-          3'b010: begin
-            inst_buffer[23:16] <= mem_din;
-            mem_a <= pc + 3;
-            byte_cnt <= 3'b011;
-          end
-          3'b011: begin
-            inst <= {mem_din, inst_buffer[23:0]};
-            state <= STATE_ID;
-          end
-        endcase
+      STATE_IF_1: begin
+        // Fetch byte 0, request byte 1
+        inst_buffer[7:0] <= mem_din;
+        mem_a <= pc + 1;
+        state <= STATE_IF_2;
+      end
+
+      STATE_IF_2: begin
+        // Fetch byte 1, request byte 2
+        inst_buffer[15:8] <= mem_din;
+        mem_a <= pc + 2;
+        state <= STATE_IF_3;
+      end
+
+      STATE_IF_3: begin
+        // Fetch byte 2, request byte 3
+        inst_buffer[23:16] <= mem_din;
+        mem_a <= pc + 3;
+        state <= STATE_IF_4;
+      end
+
+      STATE_IF_4: begin
+        // Fetch byte 3, complete instruction
+        inst <= {mem_din, inst_buffer[23:0]};
+        state <= STATE_ID;
       end
 
       STATE_ID: begin
@@ -182,14 +189,19 @@ always @(posedge clk_in) begin
 
       STATE_EX: begin
         // Execute
+        is_mem_read <= 1'b0;
+        is_mem_write <= 1'b0;
+
         case (opcode)
           OP_LUI: begin
             alu_result <= imm;
+            pc <= pc + 4;
             state <= STATE_WB;
           end
 
           OP_AUIPC: begin
             alu_result <= pc + imm;
+            pc <= pc + 4;
             state <= STATE_WB;
           end
 
@@ -220,17 +232,26 @@ always @(posedge clk_in) begin
 
           OP_LOAD: begin
             mem_addr <= rs1_val + imm;
-            mem_a <= rs1_val + imm;
-            mem_wr <= 1'b0;
-            byte_cnt <= 3'b0;
-            state <= STATE_MEM_READ;
+            is_mem_read <= 1'b1;
+            case (funct3[1:0])
+              2'b00: mem_access_size <= 2'd0; // LB/LBU - 1 byte
+              2'b01: mem_access_size <= 2'd1; // LH/LHU - 2 bytes
+              2'b10: mem_access_size <= 2'd2; // LW - 4 bytes
+              default: mem_access_size <= 2'd0;
+            endcase
+            state <= STATE_MEM;
           end
 
           OP_STORE: begin
             mem_addr <= rs1_val + imm;
-            mem_a <= rs1_val + imm;
-            byte_cnt <= 3'b0;
-            state <= STATE_MEM_WRITE;
+            is_mem_write <= 1'b1;
+            case (funct3[1:0])
+              2'b00: mem_access_size <= 2'd0; // SB - 1 byte
+              2'b01: mem_access_size <= 2'd1; // SH - 2 bytes
+              2'b10: mem_access_size <= 2'd2; // SW - 4 bytes
+              default: mem_access_size <= 2'd0;
+            endcase
+            state <= STATE_MEM;
           end
 
           OP_IMM: begin
@@ -249,6 +270,7 @@ always @(posedge clk_in) begin
                   alu_result <= rs1_val >> imm[4:0];
               end
             endcase
+            pc <= pc + 4;
             state <= STATE_WB;
           end
 
@@ -273,6 +295,7 @@ always @(posedge clk_in) begin
               3'b110: alu_result <= rs1_val | rs2_val; // OR
               3'b111: alu_result <= rs1_val & rs2_val; // AND
             endcase
+            pc <= pc + 4;
             state <= STATE_WB;
           end
 
@@ -283,104 +306,125 @@ always @(posedge clk_in) begin
         endcase
       end
 
-      STATE_MEM_READ: begin
-        case (byte_cnt)
-          3'b000: begin
-            mem_buffer[7:0] <= mem_din;
-            if (funct3 == 3'b000 || funct3 == 3'b100) begin
-              // LB or LBU - 1 byte
-              if (funct3 == 3'b000) // LB
-                alu_result <= {{24{mem_din[7]}}, mem_din};
-              else // LBU
-                alu_result <= {24'b0, mem_din};
-              state <= STATE_WB;
-            end
-            else begin
-              mem_a <= mem_addr + 1;
-              byte_cnt <= 3'b001;
-            end
-          end
-          3'b001: begin
-            mem_buffer[15:8] <= mem_din;
-            if (funct3 == 3'b001 || funct3 == 3'b101) begin
-              // LH or LHU - 2 bytes
-              if (funct3 == 3'b001) // LH
-                alu_result <= {{16{mem_din[7]}}, mem_din, mem_buffer[7:0]};
-              else // LHU
-                alu_result <= {16'b0, mem_din, mem_buffer[7:0]};
-              state <= STATE_WB;
-            end
-            else begin
-              mem_a <= mem_addr + 2;
-              byte_cnt <= 3'b010;
-            end
-          end
-          3'b010: begin
-            mem_buffer[23:16] <= mem_din;
-            mem_a <= mem_addr + 3;
-            byte_cnt <= 3'b011;
-          end
-          3'b011: begin
-            alu_result <= {mem_din, mem_buffer[23:0]};
-            state <= STATE_WB;
-          end
-        endcase
+      STATE_MEM: begin
+        if (is_mem_read) begin
+          // Start memory read
+          mem_a <= mem_addr;
+          mem_wr <= 1'b0;
+          mem_byte_idx <= 2'd0;
+          state <= STATE_MEM_WAIT;
+        end
+        else if (is_mem_write) begin
+          // Start memory write
+          mem_a <= mem_addr;
+          mem_dout <= rs2_val[7:0];
+          mem_wr <= 1'b1;
+          mem_byte_idx <= 2'd0;
+          state <= STATE_MEM_WAIT;
+        end
+        else begin
+          state <= STATE_WB;
+        end
       end
 
-      STATE_MEM_WRITE: begin
-        case (byte_cnt)
-          3'b000: begin
-            mem_dout <= rs2_val[7:0];
-            mem_wr <= 1'b1;
-            if (funct3 == 3'b000) begin
-              // SB - 1 byte
+      STATE_MEM_WAIT: begin
+        if (is_mem_read) begin
+          // Handle memory read
+          case (mem_byte_idx)
+            2'd0: begin
+              mem_buffer[7:0] <= mem_din;
+              if (mem_access_size == 2'd0) begin
+                // 1 byte read complete
+                if (funct3[2]) // LBU
+                  alu_result <= {24'b0, mem_din};
+                else // LB
+                  alu_result <= {{24{mem_din[7]}}, mem_din};
+                pc <= pc + 4;
+                state <= STATE_WB;
+              end
+              else begin
+                mem_a <= mem_addr + 1;
+                mem_byte_idx <= 2'd1;
+              end
+            end
+            2'd1: begin
+              mem_buffer[15:8] <= mem_din;
+              if (mem_access_size == 2'd1) begin
+                // 2 byte read complete
+                if (funct3[2]) // LHU
+                  alu_result <= {16'b0, mem_din, mem_buffer[7:0]};
+                else // LH
+                  alu_result <= {{16{mem_din[7]}}, mem_din, mem_buffer[7:0]};
+                pc <= pc + 4;
+                state <= STATE_WB;
+              end
+              else begin
+                mem_a <= mem_addr + 2;
+                mem_byte_idx <= 2'd2;
+              end
+            end
+            2'd2: begin
+              mem_buffer[23:16] <= mem_din;
+              mem_a <= mem_addr + 3;
+              mem_byte_idx <= 2'd3;
+            end
+            2'd3: begin
+              // 4 byte read complete
+              alu_result <= {mem_din, mem_buffer[23:0]};
+              pc <= pc + 4;
               state <= STATE_WB;
+            end
+          endcase
+        end
+        else if (is_mem_write) begin
+          // Handle memory write
+          case (mem_byte_idx)
+            2'd0: begin
+              if (mem_access_size == 2'd0) begin
+                // 1 byte write complete
+                mem_wr <= 1'b0;
+                pc <= pc + 4;
+                state <= STATE_IF;
+              end
+              else begin
+                mem_a <= mem_addr + 1;
+                mem_dout <= rs2_val[15:8];
+                mem_byte_idx <= 2'd1;
+              end
+            end
+            2'd1: begin
+              if (mem_access_size == 2'd1) begin
+                // 2 byte write complete
+                mem_wr <= 1'b0;
+                pc <= pc + 4;
+                state <= STATE_IF;
+              end
+              else begin
+                mem_a <= mem_addr + 2;
+                mem_dout <= rs2_val[23:16];
+                mem_byte_idx <= 2'd2;
+              end
+            end
+            2'd2: begin
+              mem_a <= mem_addr + 3;
+              mem_dout <= rs2_val[31:24];
+              mem_byte_idx <= 2'd3;
+            end
+            2'd3: begin
+              // 4 byte write complete
               mem_wr <= 1'b0;
+              pc <= pc + 4;
+              state <= STATE_IF;
             end
-            else begin
-              mem_a <= mem_addr + 1;
-              byte_cnt <= 3'b001;
-            end
-          end
-          3'b001: begin
-            mem_dout <= rs2_val[15:8];
-            mem_wr <= 1'b1;
-            if (funct3 == 3'b001) begin
-              // SH - 2 bytes
-              state <= STATE_WB;
-              mem_wr <= 1'b0;
-            end
-            else begin
-              mem_a <= mem_addr + 2;
-              byte_cnt <= 3'b010;
-            end
-          end
-          3'b010: begin
-            mem_dout <= rs2_val[23:16];
-            mem_wr <= 1'b1;
-            mem_a <= mem_addr + 3;
-            byte_cnt <= 3'b011;
-          end
-          3'b011: begin
-            mem_dout <= rs2_val[31:24];
-            mem_wr <= 1'b1;
-            state <= STATE_WB;
-            mem_wr <= 1'b0;
-          end
-        endcase
+          endcase
+        end
       end
 
       STATE_WB: begin
         // Write back
-        if (opcode != OP_BRANCH && opcode != OP_STORE && rd != 5'b00000) begin
+        if (rd != 5'b00000 && opcode != OP_BRANCH && opcode != OP_STORE) begin
           registers[rd] <= alu_result;
         end
-
-        // Update PC for non-branch/jump instructions
-        if (opcode != OP_JAL && opcode != OP_JALR && opcode != OP_BRANCH) begin
-          pc <= pc + 4;
-        end
-
         state <= STATE_IF;
       end
 
